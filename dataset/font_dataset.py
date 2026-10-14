@@ -32,12 +32,16 @@ class FontDataset(Dataset):
 
     def get_path(self):
         self.target_images = []
-        # images with related style  
+        # images with related style
         self.style_to_images = {}
         target_image_dir = f"{self.root}/{self.phase}/TargetImage"
+        # 只匹配图片后缀，过滤掉 thumbs.db 等系统文件
+        img_exts = ('.jpg', '.jpeg', '.png', '.bmp', '.tif', '.tiff')
         for style in os.listdir(target_image_dir):
             images_related_style = []
             for img in os.listdir(f"{target_image_dir}/{style}"):
+                if not img.lower().endswith(img_exts):
+                    continue
                 img_path = f"{target_image_dir}/{style}/{img}"
                 self.target_images.append(img_path)
                 images_related_style.append(img_path)

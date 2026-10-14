@@ -3,6 +3,7 @@ import math
 import time
 import logging
 from tqdm.auto import tqdm
+from PIL import Image
 
 import torch
 import torch.nn.functional as F
@@ -17,6 +18,8 @@ from dataset.font_dataset import FontDataset
 from dataset.collate_fn import CollateFN
 from configs.fontdiffuser import get_parser
 from src import (FontDiffuserModel,
+                 FontDiffuserModelDPM,
+                 FontDiffuserDPMPipeline,
                  ContentPerceptualLoss,
                  build_unet,
                  build_unet_with_parallel_layers,
@@ -25,9 +28,10 @@ from src import (FontDiffuserModel,
                  build_ddpm_scheduler,
                  build_scr)
 from utils import (save_args_to_yaml,
-                   x0_from_epsilon, 
-                   reNormalize_img, 
-                   normalize_mean_std)
+                   x0_from_epsilon,
+                   reNormalize_img,
+                   normalize_mean_std,
+                   clean_font_background)
 
 
 logger = get_logger(__name__)
@@ -44,6 +48,87 @@ def get_args():
     args.content_image_size = (content_image_size, content_image_size)
 
     return args
+
+
+def make_sample_grid(target_images, generated_images, resolution):
+    """Create a 2×N grid image: first row = target (ground truth), second row = generated.
+
+    Args:
+        target_images: list of PIL Images (un-normalized targets)
+        generated_images: list of PIL Images (model output)
+        resolution: int, size of each cell
+    Returns:
+        PIL Image grid
+    """
+    n = len(target_images)
+    grid = Image.new('RGB', (resolution * n, resolution * 2))
+    for i, (tgt, gen) in enumerate(zip(target_images, generated_images)):
+        tgt = tgt.resize((resolution, resolution), Image.LANCZOS)
+        gen = gen.resize((resolution, resolution), Image.LANCZOS)
+        grid.paste(tgt, (i * resolution, 0))
+        grid.paste(gen, (i * resolution, resolution))
+    return grid
+
+
+def sample_during_training(model, noise_scheduler, fixed_samples, args, accelerator, global_step):
+    """Run DPM-Solver sampling on fixed content-style pairs and save a comparison grid.
+
+    Creates a temporary FontDiffuserModelDPM that shares weights with the training model,
+    so no checkpoint loading is needed — it always uses the latest weights.
+    """
+    raw_model = accelerator.unwrap_model(model)
+    device = accelerator.device
+
+    dpm_model = FontDiffuserModelDPM(
+        unet=raw_model.unet,
+        style_encoder=raw_model.style_encoder,
+        content_encoder=raw_model.content_encoder,
+    )
+    pipe = FontDiffuserDPMPipeline(
+        model=dpm_model,
+        ddpm_train_scheduler=noise_scheduler,
+        model_type=args.model_type,
+        guidance_type=args.guidance_type,
+        guidance_scale=args.guidance_scale,
+    )
+
+    raw_model.eval()
+
+    with torch.no_grad():
+        content_batch = torch.stack([s['content_image'] for s in fixed_samples]).to(device)
+        style_batch = torch.stack([s['style_image'] for s in fixed_samples]).to(device)
+
+        gen_images = pipe.generate(
+            content_images=content_batch,
+            style_images=style_batch,
+            batch_size=args.num_sample_images,
+            order=args.order,
+            num_inference_step=args.num_inference_steps,
+            content_encoder_downsample_size=args.content_encoder_downsample_size,
+            dm_size=args.content_image_size,
+            algorithm_type=args.algorithm_type,
+            skip_type=args.skip_type,
+            method=args.method,
+        )
+
+    # 用 content 图像的白底区域清洗生成图片的彩色背景
+    gen_images_clean = [
+        clean_font_background(gen, s['content_image'])
+        for gen, s in zip(gen_images, fixed_samples)
+    ]
+
+    target_pils = [transforms.ToPILImage()(s['nonorm_target_image']) for s in fixed_samples]
+    grid = make_sample_grid(target_pils, gen_images_clean, args.resolution)
+
+    sample_dir = f"{args.output_dir}/samples"
+    os.makedirs(sample_dir, exist_ok=True)
+    save_path = f"{sample_dir}/step_{global_step:06d}.png"
+    grid.save(save_path)
+
+    logging.info(f"[Sample] Saved grid to {save_path}")
+    print(f"Saved sample grid at step {global_step}: {save_path}")
+
+    raw_model.train()
 
 
 def main():
@@ -121,7 +206,17 @@ def main():
         scr=args.phase_2)
     train_dataloader = torch.utils.data.DataLoader(
         train_font_dataset, shuffle=True, batch_size=args.train_batch_size, collate_fn=CollateFN())
-    
+
+    # Pick fixed samples for mid-training sampling (evenly spaced across dataset)
+    if accelerator.is_main_process and args.sample_interval > 0:
+        dataset_size = len(train_font_dataset)
+        indices = [i * dataset_size // args.num_sample_images for i in range(args.num_sample_images)]
+        fixed_samples = [train_font_dataset[idx] for idx in indices]
+        logging.info(f"Picked {len(fixed_samples)} fixed samples for mid-training sampling.")
+        print(f"Picked {len(fixed_samples)} fixed samples for mid-training sampling at indices {indices}.")
+    else:
+        fixed_samples = None
+
     # Build optimizer and learning rate
     if args.scale_lr:
         args.learning_rate = (
@@ -258,6 +353,22 @@ def main():
                         torch.save(model, f"{save_dir}/total_model.pth")
                         logging.info(f"[{time.strftime('%Y-%m-%d %H:%M:%S',time.localtime(time.time()))}] Save the checkpoint on global step {global_step}")
                         print("Save the checkpoint on global step {}".format(global_step))
+
+                    # Mid-training sampling
+                    if fixed_samples is not None and global_step % args.sample_interval == 0:
+                        logging.info(f"Generating sample grid at step {global_step}...")
+                        try:
+                            sample_during_training(
+                                model=model,
+                                noise_scheduler=noise_scheduler,
+                                fixed_samples=fixed_samples,
+                                args=args,
+                                accelerator=accelerator,
+                                global_step=global_step,
+                            )
+                        except Exception as e:
+                            logging.warning(f"Sampling failed at step {global_step}: {e}")
+                            print(f"Warning: Sampling failed at step {global_step}: {e}")
 
             logs = {"step_loss": loss.detach().item(), "lr": lr_scheduler.get_last_lr()[0]}
             if global_step % args.log_interval == 0:

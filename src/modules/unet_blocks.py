@@ -864,12 +864,13 @@ class ParallelDownBlock2D(nn.Module):
     def forward(self, hidden_states, temb=None, **kwargs):
         output_states = ()
 
-        for resnet, self_attn in zip(self.resnets, self. self_attentions):
-            # 1. ResNet特征精炼
-            hidden_states = resnet(hidden_states, temb)
-            
-            # 2. 自注意力增强 - 移除多余的残差连接
-            hidden_states = self_attn(hidden_states)  # SelfAttentionBlock内部已有残差连接
+        for resnet, self_attn in zip(self.resnets, self.self_attentions):
+            # 学习分支：按时间步推进特征精炼
+            branch_learn = resnet(hidden_states, temb)
+            # 复习分支：内省特征内部关系（从同一输入出发，真正并行）
+            branch_review = self_attn(hidden_states)
+            # 并行融合
+            hidden_states = branch_learn + branch_review
 
             output_states += (hidden_states,)
 
@@ -910,15 +911,17 @@ class ParallelUpBlock2D(nn.Module):
 
         resnets = []
         self_attentions = []
+        review_projs = []
 
         for i in range(num_layers):
             res_skip_channels = in_channels if (i == num_layers - 1) else out_channels
             resnet_in_channels = prev_output_channel if i == 0 else out_channels
+            concat_channels = resnet_in_channels + res_skip_channels
 
             # ResNet块
             resnets.append(
                 ResnetBlock2D(
-                    in_channels=resnet_in_channels + res_skip_channels,
+                    in_channels=concat_channels,
                     out_channels=out_channels,
                     temb_channels=temb_channels,
                     eps=resnet_eps,
@@ -930,21 +933,27 @@ class ParallelUpBlock2D(nn.Module):
                     pre_norm=resnet_pre_norm,
                 )
             )
-            
-            # 自注意力块 - 修正参数
+
+            # 复习分支投影：把 concat 特征降到 out_channels，匹配 SelfAttentionBlock
+            review_projs.append(
+                nn.Conv2d(concat_channels, out_channels, kernel_size=1)
+            )
+
+            # 自注意力块
             print(f"Creating self-attention for ParallelUpBlock2D layer {i+1}")
             self_attentions. append(
                 SelfAttentionBlock(
-                    in_channels=out_channels,  # 修正：使用out_channels
+                    in_channels=out_channels,
                     n_heads=attn_num_head_channels,
-                    d_head=out_channels // attn_num_head_channels,  # 修正：计算d_head
+                    d_head=out_channels // attn_num_head_channels,
                     dropout=dropout,
                     num_groups=resnet_groups,
                 )
             )
 
         self.resnets = nn.ModuleList(resnets)
-        self. self_attentions = nn.ModuleList(self_attentions)
+        self.self_attentions = nn.ModuleList(self_attentions)
+        self.review_projs = nn.ModuleList(review_projs)
 
 
         #上采样层
@@ -960,23 +969,23 @@ class ParallelUpBlock2D(nn.Module):
         print(f"Created ParallelUpBlock2D: {prev_output_channel}+{in_channels}->{out_channels}, {num_layers} layers, upsample={add_upsample}")
 
     def forward(self, hidden_states, res_hidden_states_tuple, temb=None, upsample_size=None, **kwargs):
-        for resnet, self_attn in zip(self.resnets, self.self_attentions):
+        for resnet, self_attn, review_proj in zip(self.resnets, self.self_attentions, self.review_projs):
             # 处理跳跃连接
             res_hidden_states = res_hidden_states_tuple[-1]
             res_hidden_states_tuple = res_hidden_states_tuple[:-1]
 
-            # ✅ 处理跳跃连接尺寸不匹配（这是正常的！）
-            if hidden_states. shape[2:] != res_hidden_states.shape[2:]:
+            # 处理跳跃连接尺寸不匹配
+            if hidden_states.shape[2:] != res_hidden_states.shape[2:]:
                 import torch.nn.functional as F
                 res_hidden_states = F.interpolate(
                     res_hidden_states,
                     size=hidden_states.shape[2:],
-                    mode='bilinear', 
+                    mode='bilinear',
                     align_corners=False
                 )
-            
+
             # 拼接跳跃连接
-            hidden_states = torch.cat([hidden_states, res_hidden_states], dim=1)
+            hidden_states_cat = torch.cat([hidden_states, res_hidden_states], dim=1)
 
             if self.training and self.gradient_checkpointing:
                 def create_custom_forward(module):
@@ -984,24 +993,25 @@ class ParallelUpBlock2D(nn.Module):
                         return module(*inputs)
                     return custom_forward
 
-                # ResNet处理
-                hidden_states = torch.utils.checkpoint. checkpoint(
-                    create_custom_forward(resnet), hidden_states, temb
+                # 学习分支：ResNet 处理 concat 特征（内部降通道）
+                branch_learn = torch.utils.checkpoint.checkpoint(
+                    create_custom_forward(resnet), hidden_states_cat, temb
                 )
-                # 自注意力处理
-                hidden_states = torch.utils.checkpoint.checkpoint(
-                    create_custom_forward(self_attn), hidden_states
-                )
+                # 复习分支：投影 + 自注意力（不 checkpoint，轻量）
+                branch_review = self_attn(review_proj(hidden_states_cat))
+                # 并行融合
+                hidden_states = branch_learn + branch_review
             else:
-                # 1. ResNet处理跳跃连接和特征精炼
-                hidden_states = resnet(hidden_states, temb)
-                
-                # 2. 自注意力增强
-                hidden_states = self_attn(hidden_states)  # 移除多余的残差连接
+                # 学习分支：ResNet 处理 concat 特征（384→128）
+                branch_learn = resnet(hidden_states_cat, temb)
+                # 复习分支：投影到 128ch 再做自注意力（从同一 concat 输入出发）
+                branch_review = self_attn(review_proj(hidden_states_cat))
+                # 并行融合
+                hidden_states = branch_learn + branch_review
 
         # 上采样
         if self.upsamplers is not None:
             for upsampler in self.upsamplers:
                 hidden_states = upsampler(hidden_states, upsample_size)
 
-        return hidden_states  # 注意：平行块不返回offset，与普通UpBlock2D一致
+        return hidden_states  # 平行块不返回offset，与普通UpBlock2D一致

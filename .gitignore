@@ -203,6 +203,7 @@ wandb
 *.ttf
 *.otf
 *.TTF
+thumbs.db
 
 # 如果你发现了刚才那30万个文件所在的文件夹（比如叫 my_dataset），把它也加进来
 data_examples/train/

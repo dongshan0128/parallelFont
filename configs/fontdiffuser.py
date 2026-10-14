@@ -55,6 +55,11 @@ def get_parser():
     parser.add_argument("--gradient_accumulation_steps", type=int, default=1, 
                         help="Number of updates steps to accumulate before performing a backward/update pass.",)
     parser.add_argument("--log_interval", type=int, default=100, help="The log interval of training.")
+    ## mid-training sampling
+    parser.add_argument("--sample_interval", type=int, default=20000,
+                        help="Interval (in steps) to generate sample images during training.")
+    parser.add_argument("--num_sample_images", type=int, default=10,
+                        help="Number of sample images to generate per sampling.")
     ## learning rate
     parser.add_argument("--learning_rate", type=float, default=1e-4, 
                         help="Initial learning rate (after the potential warmup period) to use.")

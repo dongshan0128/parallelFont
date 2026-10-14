@@ -10,6 +10,40 @@ from fontTools.ttLib import TTFont
 import torch
 import torchvision.transforms as transforms
 
+
+def clean_font_background(generated_image, content_tensor, threshold=0.9):
+    """用 content 图像的白底区域清洗生成结果的彩色背景。
+
+    字体生成的约束：content 图中白底（笔画以外）的区域，生成图也应该是纯白。
+    content 中黑色笔画区域保留生成结果不变。
+
+    Args:
+        generated_image: PIL Image, 生成结果, values in [0, 255]
+        content_tensor: torch.Tensor [3, H, W] or [1, 3, H, W],
+                        归一化后的 content 图像 (Normalize([0.5],[0.5]) → [-1,1])
+        threshold: content 中大于此值的像素视为背景（白底）
+
+    Returns:
+        PIL Image, 清洗后的结果
+    """
+    # content_tensor → numpy [H, W, 3] in [0, 1]
+    if content_tensor.dim() == 4:
+        content_tensor = content_tensor[0]
+    content_np = content_tensor.permute(1, 2, 0).cpu().numpy()
+    content_np = (content_np + 1) / 2  # [-1,1] → [0,1]
+
+    # 白底区域 mask: 三通道平均值 > threshold
+    mask = content_np.mean(axis=2) > threshold  # [H, W], True=背景
+
+    # 生成图 → numpy [H, W, 3] in [0, 1]
+    gen_np = np.array(generated_image).astype(np.float32) / 255.0
+
+    # 背景置白
+    gen_np[mask] = [1.0, 1.0, 1.0]
+
+    return Image.fromarray((gen_np * 255).astype(np.uint8))
+
+
 def save_args_to_yaml(args, output_file):
     # Convert args namespace to a dictionary
     args_dict = vars(args)
