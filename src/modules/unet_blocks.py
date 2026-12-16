@@ -870,7 +870,10 @@ class ParallelDownBlock2D(nn.Module):
             # 复习分支：内省特征内部关系（从同一输入出发，真正并行）
             branch_review = self_attn(hidden_states)
             # 并行融合
-            hidden_states = branch_learn + branch_review
+            if hasattr(self, "fusion_gate"):
+                hidden_states = self.fusion_gate(branch_learn, branch_review, temb, kwargs["style_tokens"])
+            else:
+                hidden_states = branch_learn + branch_review
 
             output_states += (hidden_states,)
 
@@ -1000,14 +1003,20 @@ class ParallelUpBlock2D(nn.Module):
                 # 复习分支：投影 + 自注意力（不 checkpoint，轻量）
                 branch_review = self_attn(review_proj(hidden_states_cat))
                 # 并行融合
-                hidden_states = branch_learn + branch_review
+                if hasattr(self, "fusion_gate"):
+                    hidden_states = self.fusion_gate(branch_learn, branch_review, temb, kwargs["style_tokens"])
+                else:
+                    hidden_states = branch_learn + branch_review
             else:
                 # 学习分支：ResNet 处理 concat 特征（384→128）
                 branch_learn = resnet(hidden_states_cat, temb)
                 # 复习分支：投影到 128ch 再做自注意力（从同一 concat 输入出发）
                 branch_review = self_attn(review_proj(hidden_states_cat))
                 # 并行融合
-                hidden_states = branch_learn + branch_review
+                if hasattr(self, "fusion_gate"):
+                    hidden_states = self.fusion_gate(branch_learn, branch_review, temb, kwargs["style_tokens"])
+                else:
+                    hidden_states = branch_learn + branch_review
 
         # 上采样
         if self.upsamplers is not None:

@@ -61,6 +61,7 @@ class UNet(ModelMixin, ConfigMixin):
 
         self.sample_size = sample_size
         time_embed_dim = block_out_channels[0] * 4
+        self._fusion_dims = (time_embed_dim, cross_attention_dim)
 
         # input
         self.conv_in = nn.Conv2d(in_channels, block_out_channels[0], kernel_size=3, padding=(1, 1))
@@ -227,6 +228,18 @@ class UNet(ModelMixin, ConfigMixin):
         if isinstance(module, (DownBlock2D, UpBlock2D)):
             module.gradient_checkpointing = value
 
+    def enable_adaptive_fusion(self):
+        """Call after loading legacy weights and before constructing the optimizer.
+
+        For gated checkpoints, enable before strict state dict loading.
+        """
+        from .unet_blocks import ParallelDownBlock2D, ParallelUpBlock2D
+        for block in (*self.down_blocks, *self.up_blocks):
+            if isinstance(block, (ParallelDownBlock2D, ParallelUpBlock2D)) and not hasattr(block, "fusion_gate"):
+                ref = next(block.parameters())
+                block.fusion_gate = AdaptiveFusion(block.resnets[0].out_channels, *self._fusion_dims).to(ref)
+        return self
+
     def forward(
         self,
         sample: torch.FloatTensor,
@@ -287,7 +300,8 @@ class UNet(ModelMixin, ConfigMixin):
                 )
             else:
                 # 其余块
-                sample, res_samples = downsample_block(hidden_states=sample, temb=emb)   
+                extra = {"style_tokens": encoder_hidden_states[2]} if hasattr(downsample_block, "fusion_gate") else {}
+                sample, res_samples = downsample_block(hidden_states=sample, temb=emb, **extra)
 
             
             down_block_res_samples += res_samples
@@ -335,7 +349,7 @@ class UNet(ModelMixin, ConfigMixin):
                     sample = upsample_block(
                         hidden_states=sample, 
                         res_hidden_states_tuple=res_samples, 
-                        temb=emb
+                        temb=emb, style_tokens=encoder_hidden_states[2]
                     )
                 else:
                     # 普通上采样块
@@ -356,3 +370,22 @@ class UNet(ModelMixin, ConfigMixin):
             return (sample, offset_out_sum)
 
         return UNetOutput(sample=sample)
+
+
+class AdaptiveFusion(nn.Module):
+    """Condition the review branch on local features, timestep and reference style."""
+
+    def __init__(self, channels, time_dim, style_dim):
+        super().__init__()
+        self.proj = nn.Sequential(
+            nn.Linear(channels + time_dim + style_dim, 64), nn.SiLU(), nn.Linear(64, channels)
+        )
+        # Unit scale preserves the pretrained additive fusion exactly at initialization.
+        nn.init.zeros_(self.proj[-1].weight)
+        nn.init.zeros_(self.proj[-1].bias)
+
+    def forward(self, local, review, temb, style_tokens):
+        features = (local.mean((2, 3)), temb, style_tokens.mean(1))
+        normalized = [nn.functional.layer_norm(x, (x.size(-1),)) for x in features]
+        scale = 1 + self.proj(torch.cat(normalized, dim=-1)).tanh()
+        return local + review * scale.to(review.dtype)[:, :, None, None]
