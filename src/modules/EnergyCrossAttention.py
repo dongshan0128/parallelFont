@@ -57,6 +57,11 @@ class EnergyCrossAttnProcessor:
             output_state = output_state_temp
             C_edit = []
 
+        step = getattr(attn, "energy_step", 0.0)
+        refine = step > 0 and not self_attention and edit_prompt_embeds is None
+        if refine:
+            # Equal coefficients for the data and key-normalization terms.
+            gamma_attn = gamma_norm = 1.0
         C_main = self.bayesian_context_update(
             attention_scores,
             query,
@@ -70,6 +75,18 @@ class EnergyCrossAttnProcessor:
             token_upweight=token_upweight
         )
 
+        if refine:
+            # Limit each context token's displacement relative to its own norm.
+            # Keep the direction differentiable and the norm calculation in FP32.
+            context = encoder_hidden_states.float()
+            update = C_main.float()
+            scale = context.norm(dim=-1, keepdim=True) / update.norm(
+                dim=-1, keepdim=True
+            ).clamp_min(1e-6)
+            refined = context + step * scale.clamp(max=1.0) * update
+            output_state, _, _, attention_scores = self.attend(
+                hidden_states, refined.to(encoder_hidden_states.dtype), attn, attention_mask
+            )
         return output_state, C_main, C_edit, attention_scores
 
     def cacao(
@@ -225,6 +242,9 @@ class EnergyCrossAttnProcessor:
         return attention_scores
 
 class EnergyCrossAttention(Attention):
+    # Zero preserves the original attention path.
+    energy_step = 0.0
+
     def __init__(
             self,
             query_dim: int,
@@ -281,4 +301,4 @@ class EnergyCrossAttention(Attention):
             attention_mask=mask,
             **cross_attention_kwargs
         )
-        return output
+        return output
